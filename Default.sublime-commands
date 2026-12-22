@@ -1,0 +1,4 @@
+[
+    { "caption": "Symbol Panel: Toggle", "command": "symbol_panel_toggle" },
+    { "caption": "Symbol Panel: All symbols", "command": "symbol_panel_all" }
+]

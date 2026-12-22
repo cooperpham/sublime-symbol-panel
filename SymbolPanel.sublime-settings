@@ -1,0 +1,10 @@
+{
+    // Panel width relative to the window (0.1 to 0.5)
+    "width": 0.25,
+    // Rows shown before "Show more"
+    "page_size": 10,
+    // Highlight color in the code
+    "highlight_scope": "region.yellowish",
+    // Folders skipped by "Search for this symbol"
+    "exclude_folders": [".git", "node_modules", "target", "dist", "build", "vendor", ".venv", "__pycache__"]
+}
