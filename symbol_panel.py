@@ -10,12 +10,14 @@ import sublime_plugin
 from . import core
 
 REGION_KEY = "symbol_panel"
-PANEL_KEY = "symbol_panel.view"
+DISMISSED_KEY = "symbol_panel.dismissed"
 LAYOUT_KEY = "symbol_panel.layout"
 PANEL_FLAG = "symbol_panel"
 TITLE = "Symbols"
 
 states = {}
+dismissed = set()   # ids of windows where the user closed the panel
+pending = set()     # ids of windows with a scheduled ensure_panel
 
 
 class State:
@@ -41,11 +43,13 @@ def state_of(window):
     return states.setdefault(window.id(), State())
 
 
+def panel_views(window):
+    # Found by view setting: view ids change when a session is restored.
+    return [v for v in window.views() if v.settings().get(PANEL_FLAG)]
+
+
 def panel_view(window):
-    view_id = window.settings().get(PANEL_KEY)
-    if view_id is None:
-        return None
-    return next((v for v in window.views() if v.id() == view_id), None)
+    return next(iter(panel_views(window)), None)
 
 
 def is_code_view(view):
@@ -68,8 +72,35 @@ def code_view(window):
 
 # ---------------------------------------------------------------- layout
 
+def setup_panel(panel):
+    panel.set_name(TITLE)
+    panel.set_scratch(True)
+    panel.set_read_only(True)
+    for key, value in ((PANEL_FLAG, True), ("gutter", False), ("line_numbers", False),
+                       ("highlight_line", False), ("draw_indent_guides", False),
+                       ("scroll_past_end", False), ("margin", 0)):
+        panel.settings().set(key, value)
+
+
+def restore_layout(window):
+    """Remove the panel column that was added to the window's layout."""
+    previous = window.settings().get(LAYOUT_KEY)
+    window.settings().erase(LAYOUT_KEY)
+    if not previous:
+        return
+    count = len(previous["cells"])
+    if window.num_groups() == count + 1:
+        leftovers = window.sheets_in_group(count)
+        if leftovers:
+            window.move_sheets_to_group(leftovers, 0)
+        window.set_layout(previous)
+
+
 def open_panel(window):
     view = window.active_view()
+    active_group = window.active_group()
+    # A panel column left behind without its view (restored session).
+    restore_layout(window)
     previous = window.layout()
     width = min(max(float(settings().get("width", 0.25)), 0.1), 0.5)
     cols = [c * (1 - width) for c in previous["cols"]] + [1.0]
@@ -81,14 +112,7 @@ def open_panel(window):
     # Read-only view + phantom (not an HtmlSheet): links react to the first
     # click even while the code column has focus.
     panel = window.new_file()
-    panel.set_name(TITLE)
-    panel.set_scratch(True)
-    panel.set_read_only(True)
-    for key, value in ((PANEL_FLAG, True), ("gutter", False), ("line_numbers", False),
-                       ("highlight_line", False), ("draw_indent_guides", False),
-                       ("scroll_past_end", False), ("margin", 0)):
-        panel.settings().set(key, value)
-    window.settings().set(PANEL_KEY, panel.id())
+    setup_panel(panel)
     window.move_sheets_to_group([panel.sheet()], window.num_groups() - 1)
 
     state = states[window.id()] = State()
@@ -97,29 +121,75 @@ def open_panel(window):
         state.view = view
         show_word(window, view, word_at(view))
     else:
+        window.focus_group(active_group)
         render(window)
 
 
 def close_panel(window):
-    panel = panel_view(window)
+    panels = panel_views(window)
     previous = window.settings().get(LAYOUT_KEY)
-    group = window.get_view_index(panel)[0] if panel else None
-    window.settings().erase(PANEL_KEY)
-    window.settings().erase(LAYOUT_KEY)
-    if panel:
+    group = window.get_view_index(panels[0])[0] if panels else None
+    for panel in panels:
+        panel.settings().erase(PANEL_FLAG)
         panel.close()
-    if previous:
-        count = len(previous["cells"])
-        if window.num_groups() == count + 1:
-            group = count if group is None else group
-            leftovers = [s for s in window.sheets_in_group(group)
-                         if not (panel and s.view() and s.view().id() == panel.id())]
-            if leftovers:
-                window.move_sheets_to_group(leftovers, 0)
-            window.set_layout(previous)
+    if previous and group is not None and group != len(previous["cells"]):
+        window.settings().erase(LAYOUT_KEY)  # the user rearranged the columns
+    else:
+        restore_layout(window)
     for view in window.views():
         view.erase_regions(REGION_KEY)
     states.pop(window.id(), None)
+
+
+def workspace_of(window):
+    return (window.project_file_name(), window.workspace_file_name(), window.folders())
+
+
+def set_dismissed(window, value):
+    """Remember that the user closed the panel in this window."""
+    (dismissed.add if value else dismissed.discard)(window.id())
+    window.settings().set(DISMISSED_KEY, value)
+
+
+def is_dismissed(window):
+    return window.id() in dismissed or bool(window.settings().get(DISMISSED_KEY))
+
+
+def ensure_panel(window):
+    """Open the panel in this window unless it is there or the user closed it."""
+    if not window.is_valid():
+        return
+    panels = panel_views(window)
+    if panels:
+        if is_dismissed(window):
+            close_panel(window)  # brought back by a saved workspace
+            return
+        for extra in panels[1:]:
+            extra.settings().erase(PANEL_FLAG)
+            extra.close()
+        if states.get(window.id()) is None or states[window.id()].phantoms is None:
+            setup_panel(panels[0])  # restored session: redraw it
+            render(window)
+        return
+    if not settings().get("auto_open", True) or is_dismissed(window):
+        return
+    # The Settings window has its own two-column layout.
+    if any(v.settings().get("edit_settings_view") for v in window.views()):
+        return
+    open_panel(window)
+
+
+def schedule_ensure(window):
+    """ensure_panel, once the window has finished loading."""
+    if not window or window.id() in pending:
+        return
+    pending.add(window.id())
+
+    def run():
+        pending.discard(window.id())
+        ensure_panel(window)
+
+    sublime.set_timeout(run, 200)
 
 
 # ---------------------------------------------------------------- data
@@ -364,14 +434,17 @@ def reveal(window, view, begin, end):
 class SymbolPanelToggleCommand(sublime_plugin.WindowCommand):
     def run(self):
         if panel_view(self.window):
+            set_dismissed(self.window, True)
             close_panel(self.window)
         else:
+            set_dismissed(self.window, False)
             open_panel(self.window)
 
 
 class SymbolPanelCloseCommand(sublime_plugin.WindowCommand):
     def run(self):
         view = code_view(self.window)
+        set_dismissed(self.window, True)
         close_panel(self.window)
         if view:
             self.window.focus_view(view)
@@ -507,15 +580,42 @@ class SymbolPanelOpenCommand(sublime_plugin.WindowCommand):
 class SymbolPanelListener(sublime_plugin.EventListener):
     def _window(self, view):
         window = view.window()
-        if not window or window.settings().get(PANEL_KEY) is None:
+        if not window or panel_view(window) is None:
             return None
         return window if is_code_view(view) else None
 
     def on_pre_close(self, view):
         window = view.window()
-        if window and view.id() == window.settings().get(PANEL_KEY):
-            # The user closed the panel tab by hand: restore the old layout.
-            sublime.set_timeout(lambda: close_panel(window))
+        if not window or not view.settings().get(PANEL_FLAG):
+            return
+        # Closed from outside the plugin: Cmd+W, the tab's close button, or a
+        # project switch. Only the first two keep the same workspace.
+        before = workspace_of(window)
+
+        def cleanup():
+            if not window.is_valid() or panel_views(window):
+                return
+            restore_layout(window)
+            states.pop(window.id(), None)
+            if workspace_of(window) == before:
+                set_dismissed(window, True)
+            else:
+                schedule_ensure(window)
+
+        sublime.set_timeout(cleanup, 50)
+
+    def on_new_window_async(self, window):
+        schedule_ensure(window)
+
+    def on_load_project_async(self, window):
+        schedule_ensure(window)
+
+    def on_post_window_command(self, window, command, args):
+        if command in ("prompt_open_project_or_workspace", "open_project_or_workspace",
+                       "prompt_switch_project_or_workspace", "prompt_select_workspace",
+                       "open_recent_project_or_workspace", "close_workspace",
+                       "close_project", "prompt_add_folder"):
+            schedule_ensure(window)
 
     def on_selection_modified_async(self, view):
         window = self._window(view)
@@ -530,6 +630,7 @@ class SymbolPanelListener(sublime_plugin.EventListener):
             show_word(window, view, word)
 
     def on_activated_async(self, view):
+        schedule_ensure(view.window())
         window = self._window(view)
         if not window:
             return
@@ -579,8 +680,9 @@ def plugin_loaded():
     preferences = sublime.load_settings("Preferences.sublime-settings")
     preferences.clear_on_change(PANEL_FLAG)
     preferences.add_on_change(PANEL_FLAG, lambda: sublime.set_timeout(render_all, 100))
-    # Phantoms are lost on restart: redraw panels that are still open.
-    render_all()
+    # Open (or redraw, after a restart) the panel in every window.
+    for window in sublime.windows():
+        schedule_ensure(window)
 
 
 def plugin_unloaded():

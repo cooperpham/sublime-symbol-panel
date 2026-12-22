@@ -1,4 +1,7 @@
 {
+    // Open the panel automatically in every window and project.
+    // Closing it keeps it closed in that window until you toggle it on again.
+    "auto_open": true,
     // Panel width relative to the window (0.1 to 0.5)
     "width": 0.25,
     // Rows shown before "Show more"

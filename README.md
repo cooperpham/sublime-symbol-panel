@@ -28,6 +28,7 @@ git clone https://github.com/cooperpham/sublime-symbol-panel.git "$env:APPDATA\S
 
 ## Usage
 
+- The panel opens automatically in every window and project. Close it and it stays closed in that window. To turn this off, set `"auto_open": false` in `SymbolPanel.sublime-settings`.
 - `Cmd+Option+O` (Windows/Linux: `Ctrl+Alt+O`) toggles the panel, or use the Command Palette: `Symbol Panel`.
 - Click a word in the code: the panel lists every use of it in the file and highlights them.
 - Click a row to jump to it, `▲` `▼` to step through the matches, `Show more` to see more.
