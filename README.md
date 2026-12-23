@@ -30,11 +30,12 @@ git clone https://github.com/cooperpham/sublime-symbol-panel.git "$env:APPDATA\S
 
 - The panel opens automatically in every window and project. Close it and it stays closed in that window. To turn this off, set `"auto_open": false` in `SymbolPanel.sublime-settings`.
 - `Cmd+Option+O` (Windows/Linux: `Ctrl+Alt+O`) toggles the panel, or use the Command Palette: `Symbol Panel`.
+- Opening or switching to a file lists its symbols as a tree, with a filter. Click a name to jump to it.
 - Click a symbol in the code: the panel shows its kind and qualified name, its definition, and its references across the project.
 - References in the current file are listed first; every other file is a collapsed row with a match count. Click it to expand.
 - Click a row to jump to it, `▲` `▼` to step through the matches in the current file.
 - `Search`: open Sublime's Find in Files with the symbol.
-- `← All symbols`: the file's symbol list, with a filter.
+- `← All symbols`: back to the file's symbol tree.
 
 ## Limitations
 

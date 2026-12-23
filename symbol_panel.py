@@ -2,7 +2,6 @@
 import os
 import re
 import threading
-import time
 
 import sublime
 import sublime_plugin
@@ -32,7 +31,8 @@ class State:
         self.definitions = []     # [(path or None for the current view, row, col)]
         self.expanded = set()     # other files whose matches are shown
         self.search_id = 0
-        self.typed_at = 0.0         # time of the last code edit
+        self.folded = set()       # rows of the collapsed parents in the symbol tree
+        self.opening = None       # file being opened from the panel: keep the symbol
         self.actions = []         # panel href -> (command, args)
         self.phantoms = None
         self.columns = 40         # characters of code that fit the panel width
@@ -122,9 +122,7 @@ def open_panel(window):
     state = states[window.id()] = State()
     if is_code_view(view):
         window.focus_view(view)
-        state.view = view
-        word = word_at(view)
-        show_word(window, view, word if word and is_symbol(view, word) else None)
+        show_word(window, view, None)
     else:
         window.focus_group(active_group)
         render(window)
@@ -327,6 +325,35 @@ def definitions(view):
     return [(name, region) for region, name in view.symbols()]
 
 
+def is_code(view):
+    """False for prose and data files: their symbols are headings or tables."""
+    return not view.match_selector(0, "text, source.toml, source.yaml, source.json")
+
+
+def symbol_items(view):
+    """The file's symbols with what the tree needs to show them."""
+    lines = view.substr(sublime.Region(0, view.size())).split("\n")
+    code = is_code(view)
+    items = []
+    for name, region in definitions(view):
+        row_number = view.rowcol(region.begin())[0]
+        line = lines[row_number].expandtabs(4)
+        heading = re.match(r"(#+)\s", line) if not code else None
+        short = name.strip()
+        if code:
+            short = short.split("(")[0].strip() or short
+        words = re.findall(r"\w+", short)
+        items.append({
+            "name": short,
+            "label": core.symbol_label(lines, row_number, words[-1]) if code and words else "",
+            "indent": len(heading.group(1)) if heading else len(line) - len(line.lstrip()),
+            "row": row_number,
+            "begin": region.begin(),
+            "end": region.end(),
+        })
+    return items
+
+
 def syntax_colors(view, line_region):
     background = view.style().get("foreground")
     colors = []
@@ -351,6 +378,11 @@ STYLE = """
     .row { padding: 3px 0; }
     .kind { padding: 10px 0 0 0; color: color(var(--foreground) alpha(0.6)); }
     .head { padding: 10px 0 4px 0; }
+    .help { padding: 8px 0; color: color(var(--foreground) alpha(0.6)); }
+    .filter { padding: 6px 8px; border: 1px solid color(var(--foreground) alpha(0.3)); border-radius: 6px; }
+    .filter a { color: color(var(--foreground) alpha(0.6)); }
+    .node { padding: 4px 0; }
+    .label { font-size: 0.85em; font-weight: bold; color: color(var(--foreground) alpha(0.6)); }
     .num { color: color(var(--foreground) alpha(0.5)); }
     .hl { background-color: color(var(--yellowish) alpha(0.3)); }
 </style>
@@ -412,6 +444,12 @@ def render(window):
 
 def close_button(state):
     return link(state, "symbol_panel_close", "✕")
+
+
+def title_bar(state, label, length):
+    """A header line with the close button on the right."""
+    gap = "&nbsp;" * max(1, state.width - length - 1)
+    return '<div class="bar">{}{}{}</div>'.format(label, gap, close_button(state))
 
 
 def code_row(state, view, begin, end, found):
@@ -530,8 +568,7 @@ def render_references(state, view):
     count = "{}{} {}".format(total, "+" if truncated else "",
                              "Reference" if total == 1 else "References")
     out = [
-        '<div class="bar muted">{} &nbsp;&nbsp;&nbsp; {}</div>'.format(
-            link(state, "symbol_panel_all", "← All symbols"), close_button(state)),
+        title_bar(state, link(state, "symbol_panel_all", "← All symbols"), len("← All symbols")),
         title,
         definition,
         heading(state, count, arrows),
@@ -578,22 +615,40 @@ def render_references(state, view):
 
 def render_symbols(state, view):
     out = [
-        '<div class="bar"><b>All symbols</b> &nbsp;&nbsp;&nbsp; {}</div>'.format(close_button(state)),
-        '<div class="section muted">{}</div>'.format(link(
+        title_bar(state, "<b>Symbols</b>", len("Symbols")),
+        '<div class="help">Find definitions and references for functions and other symbols '
+        'in this file by clicking a symbol below or in the code.</div>',
+        '<div class="filter">{}</div>'.format(link(
             state, "symbol_panel_filter",
-            "⌕ Filter: " + core.escape(state.filter) if state.filter else "⌕ Filter symbols…")),
+            "⌕ " + core.escape(state.filter) if state.filter else "⌕ Filter symbols")),
     ]
-    needle = state.filter.lower()
-    found = [(n, r) for n, r in definitions(view) if needle in n.lower()]
-    if not found:
-        out.append('<div class="muted">No symbols.</div>')
-    for name, region in found[:500]:
-        number = view.rowcol(region.begin())[0] + 1
-        line = view.substr(view.line(region.begin())).expandtabs(4)
-        indent = len(line) - len(line.lstrip())
-        code = "&nbsp;" * indent + core.escape(name.strip())
-        out.append(row(state, number, code, "symbol_panel_symbol",
-                       {"begin": region.begin(), "end": region.end()}))
+    items = symbol_items(view)
+    shown = core.build_tree(items, state.filter)
+    if not shown:
+        out.append('<div class="node muted">No symbols.</div>')
+    count = 0
+    for item in shown:
+        # Filtering opens every parent so that the matches are visible.
+        if not state.filter and any(items[p]["row"] in state.folded for p in item["parents"]):
+            continue
+        count += 1
+        if count > 500:
+            out.append('<div class="node muted">Too many symbols, showing only some.</div>')
+            break
+        chevron = "&nbsp;&nbsp;"
+        if item["has_children"]:
+            closed = item["row"] in state.folded and not state.filter
+            chevron = link(state, "symbol_panel_fold", "▸" if closed else "▾",
+                           {"row": item["row"]}) + "&nbsp;"
+        room = state.width - 3 * item["depth"] - len(item["label"]) - 3
+        name = item["name"]
+        if len(name) > room:
+            name = name[:max(1, room - 1)] + "…"
+        label = '<span class="label">{}</span>&nbsp;'.format(item["label"]) if item["label"] else ""
+        out.append('<div class="node">{}{}{}</div>'.format(
+            "&nbsp;" * 3 * item["depth"], chevron,
+            link(state, "symbol_panel_symbol", label + core.escape(name),
+                 {"begin": item["begin"], "end": item["end"]})))
     return "".join(out)
 
 
@@ -668,7 +723,7 @@ class SymbolPanelSymbolCommand(sublime_plugin.WindowCommand):
         words = re.findall(r"\w+", view.substr(sublime.Region(begin, end)))
         word = words[-1] if words else None
         reveal(self.window, view, begin, end)
-        if word and core.is_symbol_word(word):
+        if word and core.is_symbol_word(word) and is_code(view):
             show_word(self.window, view, word)
 
 
@@ -727,6 +782,14 @@ class SymbolPanelSearchCommand(sublime_plugin.WindowCommand):
         self.window.run_command("insert", {"characters": word})
 
 
+class SymbolPanelFoldCommand(sublime_plugin.WindowCommand):
+    def run(self, row):
+        state = state_of(self.window)
+        state.folded ^= {row}
+        refocus(self.window)
+        render(self.window)
+
+
 class SymbolPanelExpandCommand(sublime_plugin.WindowCommand):
     def run(self, path):
         state = state_of(self.window)
@@ -738,6 +801,7 @@ class SymbolPanelExpandCommand(sublime_plugin.WindowCommand):
 class SymbolPanelOpenCommand(sublime_plugin.WindowCommand):
     def run(self, path, row, col):
         self.window.focus_group(0)
+        state_of(self.window).opening = os.path.realpath(path)
         self.window.open_file("{}:{}:{}".format(path, row + 1, col + 1),
                               sublime.ENCODED_POSITION)
 
@@ -795,17 +859,31 @@ class SymbolPanelListener(sublime_plugin.EventListener):
                        "close_project", "prompt_add_folder"):
             schedule_ensure(window)
 
-    def on_selection_modified_async(self, view):
-        window = self._window(view)
-        if not window or view != window.active_view():
+    def on_post_text_command(self, view, command_name, args):
+        # A mouse click in the code picks the symbol under it. Moving the
+        # caret in any other way, or just opening a file, does not.
+        if command_name != "drag_select":
             return
-        state = state_of(window)
-        # Keep the current word while the user is typing.
-        if time.time() - state.typed_at < 0.5:
+        window = self._window(view)
+        if not window:
             return
         word = word_at(view)
+        state = state_of(window)
         if word and (word != state.word or view != state.view) and is_symbol(view, word):
             show_word(window, view, word)
+
+    def on_load_async(self, view):
+        window = self._window(view)
+        if window and state_of(window).view == view:
+            refresh_view(window, view)
+
+    def on_close(self, view):
+        for window in sublime.windows():
+            state = states.get(window.id())
+            if state and state.view == view:
+                state.view = None
+                state.word = None
+                schedule_render(window)
 
     def on_activated_async(self, view):
         schedule_ensure(view.window())
@@ -822,14 +900,12 @@ class SymbolPanelListener(sublime_plugin.EventListener):
         state = state_of(window)
         if view != state.view:
             state.filter = ""
-            word = state.word if state.word and references(view, state.word) else None
-            show_word(window, view, word)
-
-    def on_modified(self, view):
-        # Runs synchronously so it is recorded before the cursor-move event.
-        window = self._window(view)
-        if window:
-            state_of(window).typed_at = time.time()
+            state.folded = set()
+            # Only a row clicked in the panel carries the symbol to another file.
+            keep = state.opening and view.file_name() \
+                and os.path.realpath(view.file_name()) == state.opening
+            state.opening = None
+            show_word(window, view, state.word if keep else None)
 
     def on_modified_async(self, view):
         window = self._window(view)
@@ -845,6 +921,25 @@ class SymbolPanelListener(sublime_plugin.EventListener):
                 render(window)
 
         sublime.set_timeout_async(refresh, 400)
+
+
+def refresh_view(window, view):
+    """Redraw once the file's text and symbols are there."""
+    state = state_of(window)
+
+    def refresh():
+        if view.is_valid() and state.view == view:
+            if state.word:
+                state.definitions = find_definitions(window, view, state.word)
+                highlight(view, references(view, state.word))
+            render(window)
+
+    sublime.set_timeout(refresh)
+    sublime.set_timeout(refresh, 600)  # symbols can arrive after the text
+
+
+def schedule_render(window):
+    sublime.set_timeout(lambda: render(window), 100)
 
 
 def render_all():

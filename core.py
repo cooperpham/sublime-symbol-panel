@@ -125,6 +125,42 @@ def describe(lines, row, word):
     return kind, "{}::{}".format(container, word) if container else word
 
 
+def symbol_label(lines, row, word):
+    """The short kind shown in the symbol tree: class, func, enum, ..."""
+    line = lines[row] if 0 <= row < len(lines) else ""
+    declared = re.search(
+        r"\b(class|struct|interface|enum|trait|record|namespace|module|type|object|impl|const)\b", line)
+    if declared and re.search(re.escape(word), line[declared.end():]):
+        return declared.group(1)
+    kind = describe(lines, row, word)[0]
+    if kind in ("method", "function"):
+        return "func"
+    return "var" if kind in ("property", "variable") else kind
+
+
+def build_tree(items, needle=""):
+    """Nest symbols by indentation and filter them.
+
+    items: dicts with "name" and "indent", in file order. Returns the items to
+    show, each with "depth", "parents" (indexes into items) and "has_children".
+    With a needle, matching symbols keep their parents.
+    """
+    stack = []
+    for number, item in enumerate(items):
+        while stack and items[stack[-1]]["indent"] >= item["indent"]:
+            stack.pop()
+        item.update(number=number, depth=len(stack), parents=list(stack), has_children=False)
+        if stack:
+            items[stack[-1]]["has_children"] = True
+        stack.append(number)
+    needle = needle.lower()
+    keep = set()
+    for item in items:
+        if needle in item["name"].lower():
+            keep.update(item["parents"] + [item["number"]])
+    return [item for item in items if item["number"] in keep]
+
+
 class Index:
     """Project files, with their contents cached until they change on disk."""
 
