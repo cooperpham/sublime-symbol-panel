@@ -6,7 +6,7 @@ import threading
 import sublime
 import sublime_plugin
 
-from . import core
+from .lib import core
 
 REGION_KEY = "symbol_panel"
 DISMISSED_KEY = "symbol_panel.dismissed"
