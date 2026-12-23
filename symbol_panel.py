@@ -13,6 +13,7 @@ DISMISSED_KEY = "symbol_panel.dismissed"
 LAYOUT_KEY = "symbol_panel.layout"
 PANEL_FLAG = "symbol_panel"
 TITLE = "Symbols"
+LOCAL, FILES = ":local", ":files"   # list keys that cannot be file paths
 
 states = {}
 dismissed = set()   # ids of windows where the user closed the panel
@@ -24,7 +25,8 @@ class State:
     def __init__(self):
         self.view = None          # code view being analyzed
         self.word = None          # None = on the "All symbols" screen
-        self.limit = 0
+        self.limits = {}          # rows shown per list, after "Show more"
+        self.drawn = None         # the screen of the last render, to keep its scroll
         self.collapsed = False
         self.filter = ""
         self.project = None       # None (searching) | (results, truncated)
@@ -298,8 +300,10 @@ def show_word(window, view, word):
     if state.view and state.view.is_valid() and state.view != view:
         state.view.erase_regions(REGION_KEY)
     changed_word = word != state.word
+    if changed_word:
+        state.limits = {}
     if changed_word or view != state.view:
-        state.limit = settings().get("page_size", 10)
+        state.limits.pop(LOCAL, None)  # "In this file" is now another list
         state.collapsed = False
     changed_view = view != state.view
     state.view = view
@@ -384,6 +388,8 @@ STYLE = """
     .node { padding: 4px 0; }
     .label { font-size: 0.85em; font-weight: bold; color: color(var(--foreground) alpha(0.6)); }
     .num { color: color(var(--foreground) alpha(0.5)); }
+    .more { padding: 6px 0; border-top: 1px solid color(var(--foreground) alpha(0.15));
+            border-bottom: 1px solid color(var(--foreground) alpha(0.15)); }
     .hl { background-color: color(var(--yellowish) alpha(0.3)); }
 </style>
 """
@@ -438,8 +444,13 @@ def render(window):
         window.run_command(command, args)
 
     html = '<body id="symbol-panel">{}{}</body>'.format(STYLE, body)
+    # Replacing the phantom must not move the reader, except to a new screen.
+    screen = (state.word, None if state.word or not view else view.id())
+    position = panel.viewport_position() if screen == state.drawn else (0.0, 0.0)
+    state.drawn = screen
     state.phantoms.update([sublime.Phantom(sublime.Region(0), html,
                                            sublime.LAYOUT_BLOCK, navigate)])
+    panel.set_viewport_position(position, False)
 
 
 def close_button(state):
@@ -557,6 +568,16 @@ def render_definition(state, view):
     return heading(state, "Definition") + "".join(rows), head
 
 
+def shown(state, key):
+    """How many rows of the list `key` are visible."""
+    return state.limits.get(key) or settings().get("page_size", 10)
+
+
+def more_row(state, key):
+    return '<div class="more muted">{}</div>'.format(
+        link(state, "symbol_panel_more", "↕ Show more", {"key": key}))
+
+
 def render_references(state, view):
     definition, title = render_definition(state, view)
     regions, others = split_references(state, view)
@@ -583,15 +604,14 @@ def render_references(state, view):
             line = view.line(region)
             lines.setdefault((line.begin(), line.end()), []).append(region)
         for number, ((begin, end), found) in enumerate(sorted(lines.items())):
-            if number >= state.limit:
-                out.append('<div class="section">{}</div>'.format(
-                    link(state, "symbol_panel_more", "↕ Show more")))
+            if number >= shown(state, LOCAL):
+                out.append(more_row(state, LOCAL))
                 break
             out.append(code_row(state, view, begin, end, found))
 
     if state.project is None:
         out.append('<div class="section muted">Searching project…</div>')
-    for path, matches in others[:100]:
+    for path, matches in others[:shown(state, FILES)]:
         number = str(sum(len(m[3]) for m in matches))
         opened = path in state.expanded
         room = state.width - len(number) - 4
@@ -602,11 +622,13 @@ def render_references(state, view):
         out.append('<div class="row">{}</div>'.format(
             link(state, "symbol_panel_expand", label, {"path": path})))
         if opened:
-            for row_number, _, line, spans in matches[:50]:
+            for row_number, _, line, spans in matches[:shown(state, path)]:
                 out.append(file_row(state, path, row_number, line, spans))
-            if len(matches) > 50:
-                out.append('<div class="muted">{} more lines…</div>'.format(len(matches) - 50))
-    if len(others) > 100 or truncated:
+            if len(matches) > shown(state, path):
+                out.append(more_row(state, path))
+    if len(others) > shown(state, FILES):
+        out.append(more_row(state, FILES))
+    if truncated:
         out.append('<div class="section muted">Too many results, showing only some.</div>')
     out.append('<div class="section">{}</div>'.format(
         link(state, "symbol_panel_search", "⌕ Search for this symbol")))
@@ -762,9 +784,9 @@ class SymbolPanelCollapseCommand(sublime_plugin.WindowCommand):
 
 
 class SymbolPanelMoreCommand(sublime_plugin.WindowCommand):
-    def run(self):
+    def run(self, key):
         state = state_of(self.window)
-        state.limit += settings().get("page_size", 10) * 3
+        state.limits[key] = shown(state, key) + settings().get("page_size", 10)
         refocus(self.window)
         render(self.window)
 

@@ -33,6 +33,7 @@ git clone https://github.com/cooperpham/sublime-symbol-panel.git "$env:APPDATA\S
 - Opening or switching to a file lists its symbols as a tree, with a filter. Click a name to jump to it.
 - Click a symbol in the code: the panel shows its kind and qualified name, its definition, and its references across the project.
 - References in the current file are listed first; every other file is a collapsed row with a match count. Click it to expand.
+- Long lists stop at 10 rows (`page_size`); `↕ Show more` adds the next rows of that list.
 - Click a row to jump to it, `▲` `▼` to step through the matches in the current file.
 - `Search`: open Sublime's Find in Files with the symbol.
 - `← All symbols`: back to the file's symbol tree.
