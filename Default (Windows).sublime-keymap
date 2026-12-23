@@ -1,1 +1,6 @@
-[ { "keys": ["ctrl+alt+o"], "command": "symbol_panel_toggle" } ]
+// No key is bound by default. To bind one, open
+// Preferences > Package Settings > SymbolPanel > Key Bindings
+// and copy this line into your own file without the leading "//".
+[
+    // { "keys": ["ctrl+alt+o"], "command": "symbol_panel_toggle" }
+]

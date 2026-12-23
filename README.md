@@ -5,11 +5,12 @@ A GitHub-style symbols and references panel for Sublime Text 4. It lists the sym
 ## Requirements
 
 - Sublime Text 4 (build 4107 or later). Tested on build 4215 on macOS; Linux and Windows have not been tested.
-- Git, to install and update. The package is not on Package Control.
 
 ## Installation
 
-Clone the repository into Sublime Text's `Packages` folder as `SymbolPanel`. `Preferences > Browse Packages…` opens that folder.
+Once the package is listed on Package Control, run `Package Control: Install Package` from the Command Palette and pick `SymbolPanel`.
+
+Until then, or to use the latest code, clone the repository into Sublime Text's `Packages` folder as `SymbolPanel`. `Preferences > Browse Packages…` opens that folder.
 
 macOS:
 
@@ -38,8 +39,8 @@ The panel appears as soon as the package loads. It is an extra layout column on 
 ### Open and close
 
 - The panel opens automatically in every window and project.
-- `Cmd+Option+O` (Windows and Linux: `Ctrl+Alt+O`) toggles it, as does `Symbol Panel: Toggle` in the Command Palette.
-- Closing it (`✕`, closing its tab, or the shortcut) keeps it closed in that window until you toggle it on again.
+- `Symbol Panel: Toggle` in the Command Palette opens and closes it. No key is bound by default, see [Key binding](#key-binding).
+- Closing it (`✕`, closing its tab, or toggling it) keeps it closed in that window until you toggle it on again.
 
 ### All symbols
 
@@ -60,7 +61,7 @@ The panel uses the font face and size of your code.
 
 ## Settings
 
-To change a setting, create `SymbolPanel.sublime-settings` in the `Packages/User` folder and add only the keys you want to override. Editing the file inside the package would get in the way of updates.
+Open `Preferences > Package Settings > SymbolPanel > Settings`, or `Preferences: SymbolPanel Settings` in the Command Palette. Add only the keys you want to override to the file on the right.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -72,18 +73,21 @@ To change a setting, create `SymbolPanel.sublime-settings` in the `Packages/User
 
 Sublime's `folder_exclude_patterns`, `file_exclude_patterns` and `binary_file_patterns` are respected too.
 
-## Key binding conflict on macOS
+## Key binding
 
-`Cmd+Option+O` replaces Sublime's default shortcut for overwrite mode. To get that back, and to move the panel to another key, add this to `Preferences > Key Bindings`, with any free key for the second line:
+To toggle the panel with a key, open `Preferences > Package Settings > SymbolPanel > Key Bindings` and add a line to your file, for example:
 
 ```json
-{ "keys": ["super+alt+o"], "command": "toggle_overwrite" },
-{ "keys": ["ctrl+super+o"], "command": "symbol_panel_toggle" }
+[
+    { "keys": ["super+ctrl+o"], "command": "symbol_panel_toggle" }
+]
 ```
+
+On Windows and Linux, `ctrl+alt+o` is a possible choice.
 
 ## Updating
 
-Run `git pull` in the `SymbolPanel` folder. If the panel does not refresh, restart Sublime Text.
+Package Control updates the package by itself. For a clone, run `git pull` in the `SymbolPanel` folder. If the panel does not refresh, restart Sublime Text.
 
 ## Uninstalling
 

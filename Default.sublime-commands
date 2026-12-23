@@ -1,4 +1,26 @@
 [
-    { "caption": "Symbol Panel: Toggle", "command": "symbol_panel_toggle" },
-    { "caption": "Symbol Panel: All symbols", "command": "symbol_panel_all" }
+    {
+        "caption": "Symbol Panel: Toggle",
+        "command": "symbol_panel_toggle"
+    },
+    {
+        "caption": "Symbol Panel: All symbols",
+        "command": "symbol_panel_all"
+    },
+    {
+        "caption": "Preferences: SymbolPanel Settings",
+        "command": "edit_settings",
+        "args": {
+            "base_file": "${packages}/SymbolPanel/SymbolPanel.sublime-settings",
+            "default": "{\n\t$0\n}\n"
+        }
+    },
+    {
+        "caption": "Preferences: SymbolPanel Key Bindings",
+        "command": "edit_settings",
+        "args": {
+            "base_file": "${packages}/SymbolPanel/Default ($platform).sublime-keymap",
+            "default": "[\n\t$0\n]\n"
+        }
+    }
 ]
