@@ -18,6 +18,7 @@ TITLE = "Symbols"
 states = {}
 dismissed = set()   # ids of windows where the user closed the panel
 pending = set()     # ids of windows with a scheduled ensure_panel
+index = core.Index()
 
 
 class State:
@@ -27,12 +28,15 @@ class State:
         self.limit = 0
         self.collapsed = False
         self.filter = ""
-        self.project = None       # None | "searching" | (results, truncated)
+        self.project = None       # None (searching) | (results, truncated)
+        self.definitions = []     # [(path or None for the current view, row, col)]
+        self.expanded = set()     # other files whose matches are shown
         self.search_id = 0
         self.typed_at = 0.0         # time of the last code edit
         self.actions = []         # panel href -> (command, args)
         self.phantoms = None
-        self.columns = 40         # characters that fit the panel width
+        self.columns = 40         # characters of code that fit the panel width
+        self.width = 48           # characters that fit the panel width
 
 
 def settings():
@@ -119,7 +123,8 @@ def open_panel(window):
     if is_code_view(view):
         window.focus_view(view)
         state.view = view
-        show_word(window, view, word_at(view))
+        word = word_at(view)
+        show_word(window, view, word if word and is_symbol(view, word) else None)
     else:
         window.focus_group(active_group)
         render(window)
@@ -214,18 +219,99 @@ def highlight(view, regions):
                      flags=sublime.DRAW_NO_OUTLINE)
 
 
+def is_symbol(view, word):
+    """False for keywords, which GitHub does not treat as symbols."""
+    point = view.sel()[0].begin() if len(view.sel()) else 0
+    return not view.match_selector(
+        point, "keyword, storage.modifier, storage.type.function, storage.type.class, "
+               "constant.language") or view.substr(view.word(point)) != word
+
+
+def project_folders(window, view):
+    folders = window.folders()
+    if not folders and view.file_name():
+        folders = [os.path.dirname(view.file_name())]
+    return folders
+
+
+def excludes(view):
+    prefs = view.settings()
+    skip_dirs = (prefs.get("folder_exclude_patterns") or []) + settings().get("exclude_folders", [])
+    skip_files = (prefs.get("file_exclude_patterns") or []) + (prefs.get("binary_file_patterns") or [])
+    return skip_dirs, skip_files
+
+
+def find_definitions(window, view, word):
+    """Definitions of `word`: the current view first, then Sublime's index."""
+    found = []
+    for name, region in definitions(view):
+        if word in re.findall(r"\w+", name.split("(")[0]):
+            text = view.substr(view.line(region.begin()))
+            row, col = view.rowcol(region.begin())
+            match = re.compile(core.word_pattern(word)).search(text, col) \
+                or re.search(core.word_pattern(word), text)
+            if match:
+                found.append((None, row, match.start()))
+    if hasattr(window, "symbol_locations"):
+        current = os.path.realpath(view.file_name()) if view.file_name() else None
+        skip_dirs = set(settings().get("exclude_folders", []))
+        for location in window.symbol_locations(
+                word, sublime.SYMBOL_SOURCE_INDEX, sublime.SYMBOL_TYPE_DEFINITION):
+            path = os.path.realpath(location.path)
+            if path != current and not skip_dirs.intersection(path.split(os.sep)):
+                found.append((path, location.row - 1, location.col - 1))
+    return sorted(set(found), key=lambda d: (d[0] is not None, d[0] or "", d[1]))[:20]
+
+
+def start_search(window):
+    """Search the project for the current word, after a short debounce."""
+    state = state_of(window)
+    state.search_id += 1
+    search_id, word, view = state.search_id, state.word, state.view
+    if not word or not view:
+        return
+
+    def cancelled():
+        return state.search_id != search_id or states.get(window.id()) is not state
+
+    def work():
+        if cancelled():
+            return
+        skip_dirs, skip_files = excludes(view)
+        found = index.search(word, project_folders(window, view), skip_dirs, skip_files,
+                             cancelled=cancelled)
+
+        def show():
+            if not cancelled():
+                state.project = found
+                render(window)
+
+        sublime.set_timeout(show)
+
+    def debounced():
+        if not cancelled():
+            threading.Thread(target=work, daemon=True).start()
+
+    sublime.set_timeout(debounced, 150)
+
+
 def show_word(window, view, word):
     state = state_of(window)
     if state.view and state.view.is_valid() and state.view != view:
         state.view.erase_regions(REGION_KEY)
-    if word != state.word or view != state.view:
+    changed_word = word != state.word
+    if changed_word or view != state.view:
         state.limit = settings().get("page_size", 10)
         state.collapsed = False
-    if word != state.word:
-        state.project = None
-        state.search_id += 1
+    changed_view = view != state.view
     state.view = view
     state.word = word
+    if changed_word:
+        state.project = None
+        state.expanded = set()
+        start_search(window)
+    if word and (changed_word or changed_view):
+        state.definitions = find_definitions(window, view, word)
     if word:
         highlight(view, references(view, word))
     else:
@@ -260,9 +346,11 @@ STYLE = """
     a { text-decoration: none; color: var(--foreground); }
     .muted, .muted a { color: color(var(--foreground) alpha(0.6)); }
     .bar { padding: 6px 0; border-bottom: 1px solid color(var(--foreground) alpha(0.15)); }
-    .title { padding: 8px 0; font-weight: bold; }
+    .title { padding: 2px 0 8px 0; font-weight: bold; }
     .section { padding: 8px 0 4px 0; }
     .row { padding: 3px 0; }
+    .kind { padding: 10px 0 0 0; color: color(var(--foreground) alpha(0.6)); }
+    .head { padding: 10px 0 4px 0; }
     .num { color: color(var(--foreground) alpha(0.5)); }
     .hl { background-color: color(var(--yellowish) alpha(0.3)); }
 </style>
@@ -300,7 +388,9 @@ def render(window):
     if view:
         sync_font(view, panel)
     if panel.viewport_extent()[0] > 0:
-        state.columns = max(20, int(panel.viewport_extent()[0] / panel.em_width()) - 11)
+        # 24px of body padding.
+        state.width = max(24, int((panel.viewport_extent()[0] - 24) / panel.em_width()) - 1)
+        state.columns = max(16, state.width - 8)
     if view is None:
         body = '<div class="muted">Open a file to see its symbols.</div>'
     elif state.word:
@@ -324,73 +414,165 @@ def close_button(state):
     return link(state, "symbol_panel_close", "✕")
 
 
-def render_references(state, view):
+def code_row(state, view, begin, end, found):
+    """A clickable row for a line of the current view."""
+    spans = [(r.begin() - begin, r.end() - begin) for r in found]
+    line_region = sublime.Region(begin, end)
+    code = core.render_line(view.substr(line_region), spans,
+                            syntax_colors(view, line_region), state.columns)
+    return row(state, view.rowcol(begin)[0] + 1, code, "symbol_panel_goto",
+               {"begin": found[0].begin(), "end": found[0].end()})
+
+
+def file_row(state, path, row_number, line, spans):
+    code = core.render_line(line.rstrip("\r"), spans, width=state.columns)
+    return row(state, row_number + 1, code, "symbol_panel_open",
+               {"path": path, "row": row_number, "col": spans[0][0] if spans else 0})
+
+
+def relative(view, path):
+    for folder in view.window().folders():
+        real = os.path.realpath(folder)
+        if path.startswith(real + os.sep):
+            return os.path.relpath(path, real)
+    return path
+
+
+def heading(state, title, extra=""):
+    return '<div class="head"><b>{}</b> &nbsp;&nbsp;{}{}</div>'.format(
+        title, '<span class="muted">{}</span>'.format(
+            link(state, "symbol_panel_search", "Search")), extra)
+
+
+def split_references(state, view):
+    """The word's matches minus its definitions.
+
+    Returns (regions in the current view, [(path, matches)] in other files).
+    """
     word = state.word
-    regions = references(view, word)
+    defined = {}
+    for path, row_number, col in state.definitions:
+        defined.setdefault(path, {})[row_number] = col
+
+    regions = []
+    for region in references(view, word):
+        row_number, col = view.rowcol(region.begin())
+        if defined.get(None, {}).get(row_number) != col:
+            regions.append(region)
+
+    others = []
+    current = os.path.realpath(view.file_name()) if view.file_name() else None
+    for path, matches in (state.project[0] if state.project else []):
+        real = os.path.realpath(path)
+        if real == current:
+            continue
+        kept = []
+        for row_number, col, line, spans in matches:
+            skip = defined.get(real, {}).get(row_number)
+            if skip is not None:
+                # Drop the one match that is the definition itself.
+                closest = min(spans, key=lambda span: abs(span[0] - skip))
+                spans = [span for span in spans if span != closest]
+            if spans:
+                kept.append((row_number, col, line, spans))
+        if kept:
+            others.append((real, kept))
+    return regions, others
+
+
+def render_definition(state, view):
+    word = state.word
+    if not state.definitions:
+        return '', '<div class="title">{}</div>'.format(core.escape(word))
+
+    rows, last, title = [], "", None
+    for path, row_number, col in state.definitions:
+        if path is None:
+            name = "In this file"
+            line = view.substr(view.line(view.text_point(row_number, 0)))
+            lines = view.substr(sublime.Region(0, view.line(view.text_point(row_number, 0)).end())).split("\n")
+        else:
+            name = core.shorten_path(relative(view, path), state.width - 2)
+            lines = index.lines(path)
+            if row_number >= len(lines):
+                continue
+            line = lines[row_number]
+        if title is None:
+            title = core.describe(lines, row_number, word)
+        if name != last:
+            rows.append('<div class="section muted">{}</div>'.format(core.escape(name)))
+            last = name
+        match = re.compile(core.word_pattern(word)).search(line, col)
+        spans = [match.span()] if match else []
+        if path is None:
+            begin = view.text_point(row_number, 0)
+            end = view.line(begin).end()
+            found = [sublime.Region(begin + a, begin + b) for a, b in spans] \
+                or [sublime.Region(begin, begin)]
+            rows.append(code_row(state, view, begin, end, found))
+        else:
+            rows.append(file_row(state, path, row_number, line, spans))
+
+    kind, qualified = title or ("symbol", word)
+    head = '<div class="kind">{}</div><div class="title">{}</div>'.format(
+        core.escape(kind), core.escape(qualified))
+    return heading(state, "Definition") + "".join(rows), head
+
+
+def render_references(state, view):
+    definition, title = render_definition(state, view)
+    regions, others = split_references(state, view)
+    total = len(regions) + sum(len(spans) for _, matches in others for _, _, _, spans in matches)
+    truncated = bool(state.project and state.project[1])
+    arrows = ' &nbsp;&nbsp;{} &nbsp;&nbsp;{}'.format(
+        link(state, "symbol_panel_step", "▲", {"delta": -1}),
+        link(state, "symbol_panel_step", "▼", {"delta": 1}))
+    count = "{}{} {}".format(total, "+" if truncated else "",
+                             "Reference" if total == 1 else "References")
     out = [
         '<div class="bar muted">{} &nbsp;&nbsp;&nbsp; {}</div>'.format(
             link(state, "symbol_panel_all", "← All symbols"), close_button(state)),
-        '<div class="title">{}</div>'.format(core.escape(word)),
-        '<div class="bar"><b>{} {}</b> &nbsp;<span class="muted">{}</span>'
-        ' &nbsp;&nbsp; {} &nbsp;&nbsp; {}</div>'.format(
-            len(regions), "Reference" if len(regions) == 1 else "References",
-            link(state, "symbol_panel_search", "Search"),
-            link(state, "symbol_panel_step", "▲", {"delta": -1}),
-            link(state, "symbol_panel_step", "▼", {"delta": 1})),
-        '<div class="section muted">{}</div>'.format(link(
-            state, "symbol_panel_collapse",
-            ("▸" if state.collapsed else "▾") + " In this file")),
+        title,
+        definition,
+        heading(state, count, arrows),
     ]
-    if not state.collapsed:
+    if regions:
+        out.append('<div class="section muted">{}</div>'.format(link(
+            state, "symbol_panel_collapse",
+            ("▸" if state.collapsed else "▾") + " In this file")))
+    if regions and not state.collapsed:
         lines = {}
         for region in regions:
             line = view.line(region)
             lines.setdefault((line.begin(), line.end()), []).append(region)
-        for index, ((begin, end), found) in enumerate(sorted(lines.items())):
-            if index >= state.limit:
+        for number, ((begin, end), found) in enumerate(sorted(lines.items())):
+            if number >= state.limit:
                 out.append('<div class="section">{}</div>'.format(
                     link(state, "symbol_panel_more", "↕ Show more")))
                 break
-            line_region = sublime.Region(begin, end)
-            spans = [(r.begin() - begin, r.end() - begin) for r in found]
-            code = core.render_line(view.substr(line_region), spans,
-                                    syntax_colors(view, line_region), state.columns)
-            number = view.rowcol(begin)[0] + 1
-            out.append(row(state, number, code, "symbol_panel_goto",
-                           {"begin": found[0].begin(), "end": found[0].end()}))
+            out.append(code_row(state, view, begin, end, found))
 
-    out.append(render_project(state, view))
-    return "".join(out)
-
-
-def render_project(state, view):
     if state.project is None:
-        return '<div class="section">{}</div>'.format(
-            link(state, "symbol_panel_search", "⌕ Search for this symbol"))
-    if state.project == "searching":
-        return '<div class="section muted">Searching project…</div>'
-
-    results, truncated = state.project
-    out = ['<div class="section muted">In other files</div>']
-    # The current file is already listed under "In this file".
-    current = os.path.realpath(view.file_name()) if view.file_name() else None
-    results = [r for r in results if os.path.realpath(r[0]) != current]
-    if not results:
-        out.append('<div class="muted">No other files match.</div>')
-    folders = view.window().folders()
-    for path, matches in results:
-        name = path
-        for folder in folders:
-            if path.startswith(folder + os.sep):
-                name = os.path.relpath(path, folder)
-                break
-        out.append('<div class="section">{}</div>'.format(core.escape(name)))
-        for line_row, col, line, spans in matches:
-            out.append(row(state, line_row + 1, core.render_line(line, spans, width=state.columns),
-                           "symbol_panel_open",
-                           {"path": path, "row": line_row, "col": col}))
-    if truncated:
+        out.append('<div class="section muted">Searching project…</div>')
+    for path, matches in others[:100]:
+        number = str(sum(len(m[3]) for m in matches))
+        opened = path in state.expanded
+        room = state.width - len(number) - 4
+        name = core.shorten_path(relative(view, path), room)
+        label = "{}&nbsp;{}{}<b>{}</b>".format(
+            "▾" if opened else "▸", core.escape(name),
+            "&nbsp;" * max(1, room - len(name) + 2), number)
+        out.append('<div class="row">{}</div>'.format(
+            link(state, "symbol_panel_expand", label, {"path": path})))
+        if opened:
+            for row_number, _, line, spans in matches[:50]:
+                out.append(file_row(state, path, row_number, line, spans))
+            if len(matches) > 50:
+                out.append('<div class="muted">{} more lines…</div>'.format(len(matches) - 50))
+    if len(others) > 100 or truncated:
         out.append('<div class="section muted">Too many results, showing only some.</div>')
+    out.append('<div class="section">{}</div>'.format(
+        link(state, "symbol_panel_search", "⌕ Search for this symbol")))
     return "".join(out)
 
 
@@ -533,39 +715,24 @@ class SymbolPanelMoreCommand(sublime_plugin.WindowCommand):
 
 
 class SymbolPanelSearchCommand(sublime_plugin.WindowCommand):
+    """Open Sublime's Find in Files with the current word."""
+
     def run(self):
-        window = self.window
-        state = state_of(window)
-        view = code_view(window)
-        if not view or not state.word:
+        word = state_of(self.window).word
+        if not word:
             return
-        folders = window.folders()
-        if not folders and view.file_name():
-            folders = [os.path.dirname(view.file_name())]
-        prefs = view.settings()
-        skip_dirs = (prefs.get("folder_exclude_patterns") or []) + settings().get("exclude_folders", [])
-        skip_files = (prefs.get("file_exclude_patterns") or []) + (prefs.get("binary_file_patterns") or [])
-        state.search_id += 1
-        search_id, word = state.search_id, state.word
-        state.project = "searching"
-        refocus(window)
-        render(window)
+        refocus(self.window)
+        self.window.run_command("show_panel", {"panel": "find_in_files"})
+        self.window.run_command("select_all")
+        self.window.run_command("insert", {"characters": word})
 
-        def cancelled():
-            return state.search_id != search_id
 
-        def work():
-            found = core.search_folders(word, folders, skip_dirs, skip_files,
-                                        cancelled=cancelled)
-
-            def show():
-                if not cancelled():
-                    state.project = found
-                    render(window)
-
-            sublime.set_timeout(show)
-
-        threading.Thread(target=work, daemon=True).start()
+class SymbolPanelExpandCommand(sublime_plugin.WindowCommand):
+    def run(self, path):
+        state = state_of(self.window)
+        state.expanded ^= {path}
+        refocus(self.window)
+        render(self.window)
 
 
 class SymbolPanelOpenCommand(sublime_plugin.WindowCommand):
@@ -604,6 +771,17 @@ class SymbolPanelListener(sublime_plugin.EventListener):
 
         sublime.set_timeout(cleanup, 50)
 
+    def on_post_save_async(self, view):
+        # Search again so that counts follow the saved file.
+        index.forget_listings()
+        for window in sublime.windows():
+            state = states.get(window.id())
+            if state and state.word and panel_view(window):
+                if state.view and state.view.is_valid():
+                    state.definitions = find_definitions(window, state.view, state.word)
+                start_search(window)
+                render(window)
+
     def on_new_window_async(self, window):
         schedule_ensure(window)
 
@@ -626,7 +804,7 @@ class SymbolPanelListener(sublime_plugin.EventListener):
         if time.time() - state.typed_at < 0.5:
             return
         word = word_at(view)
-        if word and (word != state.word or view != state.view):
+        if word and (word != state.word or view != state.view) and is_symbol(view, word):
             show_word(window, view, word)
 
     def on_activated_async(self, view):

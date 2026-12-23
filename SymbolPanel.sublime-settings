@@ -8,6 +8,6 @@
     "page_size": 10,
     // Highlight color in the code
     "highlight_scope": "region.yellowish",
-    // Folders skipped by "Search for this symbol"
-    "exclude_folders": [".git", "node_modules", "target", "dist", "build", "vendor", ".venv", "__pycache__"]
+    // Folders skipped when searching for references
+    "exclude_folders": [".git", "bin", "obj", "node_modules", "target", "dist", "build", "vendor", ".venv", "__pycache__"]
 }

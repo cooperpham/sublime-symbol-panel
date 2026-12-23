@@ -3,9 +3,17 @@ import fnmatch
 import html
 import os
 import re
+import threading
+import time
 
 MAX_FILE_BYTES = 1024 * 1024
-MAX_MATCHES = 500
+MAX_MATCHES = 2000
+MAX_CACHE_BYTES = 300 * 1024 * 1024
+LISTING_TTL = 15  # seconds before the folders are walked again
+
+CONTAINER = re.compile(
+    r"\b(class|struct|interface|enum|trait|impl|record|module|object)\b"
+    r"(?:\s*<[^>]*>)?\s+(?:[\w.:<>]+\s+for\s+)?([A-Za-z_]\w*)")
 SNIPPET_WIDTH = 60
 
 
@@ -68,50 +76,150 @@ def _excluded(name, patterns):
     return any(fnmatch.fnmatch(name, p) for p in patterns)
 
 
-def search_folders(word, folders, skip_dirs=(), skip_files=(),
-                   cancelled=lambda: False):
-    """Search for `word` in the project folders.
+def shorten_path(path, width):
+    """Cut a path from the left so it fits `width` characters."""
+    if len(path) <= width:
+        return path
+    return "\u2026" + path[-(max(width, 2) - 1):]
 
-    Returns (results, truncated); results is a list of (path, [(row, col, line, spans)]).
+
+def _indent(line):
+    line = line.expandtabs(4)
+    return len(line) - len(line.lstrip())
+
+
+def describe(lines, row, word):
+    """(kind, qualified name) of the definition of `word` on lines[row].
+
+    The enclosing type is the nearest less indented class-like line above.
     """
-    regex = re.compile(word_pattern(word))
-    seen = set()
-    results = []
-    total = 0
-    for folder in folders:
-        for root, dirs, files in os.walk(folder):
-            dirs[:] = sorted(d for d in dirs if not _excluded(d, skip_dirs))
-            for name in sorted(files):
-                if cancelled():
-                    return results, True
-                if _excluded(name, skip_files):
-                    continue
-                path = os.path.join(root, name)
-                real = os.path.realpath(path)
-                if real in seen:
-                    continue
-                seen.add(real)
-                try:
-                    if not os.path.isfile(path) or os.path.getsize(path) > MAX_FILE_BYTES:
+    if not 0 <= row < len(lines):
+        return "symbol", word
+    line = lines[row]
+    declared = re.search(
+        r"\b(class|struct|interface|enum|trait|record|namespace|module|type|object)\s+"
+        + re.escape(word) + r"\b", line)
+    container = None
+    indent = _indent(line)
+    for above in range(row - 1, -1, -1):
+        text = lines[above]
+        stripped = text.strip()
+        if not stripped or stripped.startswith(("//", "#", "*", "/*", "{", "}", "[", "@")):
+            continue
+        if _indent(text) < indent:
+            found = CONTAINER.search(text)
+            if found:
+                container = found.group(2)
+                break
+            indent = _indent(text)
+    receiver = re.match(r"\s*func\s*\(\s*\w*\s*\*?\s*(\w+)", line)  # Go methods
+    if receiver:
+        container = receiver.group(1)
+    called = re.search(re.escape(word) + r"\s*(<[^()]*>)?\s*\(", line)
+    if declared:
+        kind = declared.group(1)
+    elif called:
+        kind = "method" if container else "function"
+    else:
+        kind = "property" if container else "variable"
+    return kind, "{}::{}".format(container, word) if container else word
+
+
+class Index:
+    """Project files, with their contents cached until they change on disk."""
+
+    def __init__(self):
+        self.listings = {}  # (folders, excludes) -> (time, paths)
+        self.cache = {}     # path -> (mtime, size, data)
+        self.cached_bytes = 0
+        self.lock = threading.Lock()
+
+    def paths(self, folders, skip_dirs, skip_files):
+        key = (tuple(folders), tuple(skip_dirs), tuple(skip_files))
+        with self.lock:
+            listing = self.listings.get(key)
+        if listing and time.time() - listing[0] < LISTING_TTL:
+            return listing[1]
+        seen, paths = set(), []
+        for folder in folders:
+            for root, dirs, files in os.walk(folder):
+                dirs[:] = sorted(d for d in dirs if not _excluded(d, skip_dirs))
+                for name in sorted(files):
+                    if _excluded(name, skip_files):
                         continue
-                    with open(path, "rb") as f:
-                        data = f.read()
-                except OSError:
+                    path = os.path.join(root, name)
+                    if os.path.islink(path):
+                        path = os.path.realpath(path)
+                    if path not in seen:
+                        seen.add(path)
+                        paths.append(path)
+        with self.lock:
+            self.listings[key] = (time.time(), paths)
+        return paths
+
+    def forget_listings(self):
+        with self.lock:
+            self.listings.clear()
+
+    def read(self, path):
+        """The bytes of a text file, or None if it is missing, big or binary."""
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        entry = self.cache.get(path)
+        if entry and entry[0] == info.st_mtime and entry[1] == info.st_size:
+            return entry[2]
+        if info.st_size > MAX_FILE_BYTES or not os.path.isfile(path):
+            return None
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return None
+        if b"\0" in data:
+            data = None
+        with self.lock:
+            if data is None or self.cached_bytes + len(data) <= MAX_CACHE_BYTES:
+                old = self.cache.get(path)
+                self.cached_bytes -= len(old[2] or b"") if old else 0
+                self.cache[path] = (info.st_mtime, info.st_size, data)
+                self.cached_bytes += len(data or b"")
+        return data
+
+    def lines(self, path):
+        data = self.read(path)
+        return [] if data is None else data.decode("utf-8", errors="replace").split("\n")
+
+    def search(self, word, folders, skip_dirs=(), skip_files=(),
+               cancelled=lambda: False):
+        """Search for `word` in the project folders.
+
+        Returns (results, truncated); results is a list of (path, [(row, col, line, spans)]).
+        """
+        regex = re.compile(word_pattern(word))
+        needle = word.encode("utf-8")
+        results = []
+        total = 0
+        for path in self.paths(folders, skip_dirs, skip_files):
+            if cancelled():
+                return results, True
+            data = self.read(path)
+            if data is None or needle not in data:
+                continue
+            matches = []
+            for row, line in enumerate(data.decode("utf-8", errors="replace").split("\n")):
+                if word not in line:
                     continue
-                if b"\0" in data:
-                    continue
-                matches = []
-                text = data.decode("utf-8", errors="replace")
-                for row, line in enumerate(text.split("\n")):
-                    line = line.rstrip("\r")
-                    spans = [m.span() for m in regex.finditer(line)]
-                    if spans:
-                        matches.append((row, spans[0][0], line, spans))
-                        total += len(spans)
-                        if total >= MAX_MATCHES:
-                            break
-                if matches:
-                    results.append((path, matches))
-                if total >= MAX_MATCHES:
-                    return results, True
-    return results, False
+                line = line.rstrip("\r")
+                spans = [m.span() for m in regex.finditer(line)]
+                if spans:
+                    matches.append((row, spans[0][0], line, spans))
+                    total += len(spans)
+                    if total >= MAX_MATCHES:
+                        break
+            if matches:
+                results.append((path, matches))
+            if total >= MAX_MATCHES:
+                return results, True
+        return results, False
